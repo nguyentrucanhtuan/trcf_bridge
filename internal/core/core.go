@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nguyentrucanhtuan/trcf_bridge/internal/attendance"
 	"github.com/nguyentrucanhtuan/trcf_bridge/internal/config"
 	"github.com/nguyentrucanhtuan/trcf_bridge/internal/printer"
 	"github.com/nguyentrucanhtuan/trcf_bridge/internal/transport"
@@ -67,13 +68,20 @@ func Run(ctx context.Context, cfgPath, version string) error {
 
 	client := transport.New(cfg.ServerURL, cfg.Token, version)
 
+	// Việc chấm công chạy trên ctx GỐC, không trên ctx của phiên: nạp lại bản gán máy in
+	// (đổi máy in trên web) không được cắt ngang một lượt đọc log đang dở — cắt là người
+	// đang đứng chờ ở ERP nhận "Bridge không trả kết quả" vì một chuyện chẳng liên quan.
+	attendance.Logf = logf
+	att := newAttendanceRunner(ctx, client)
+	defer att.wait()
+
 	// Vòng PHIÊN. Mỗi phiên là một bộ thợ ứng với một bản gán; đổi gán trên web thì
 	// phiên hiện tại rút lui gọn rồi phiên mới dựng lại theo cấu hình vừa ghi (047f).
 	//
 	// Nạp lại TRONG tiến trình, không tự thoát để chờ systemd bật lại: agent còn được
 	// chạy tay trong terminal lúc lắp đặt, và một tiến trình tự thoát ở đó là chết hẳn.
 	for {
-		reload, err := runSession(ctx, client, cfg, cfgPath, version)
+		reload, err := runSession(ctx, client, att, cfg, cfgPath, version)
 		if err != nil || !reload {
 			return err
 		}
@@ -91,6 +99,7 @@ func Run(ctx context.Context, cfgPath, version string) error {
 func runSession(
 	ctx context.Context,
 	client *transport.Client,
+	att *attendanceRunner,
 	cfg *config.Config,
 	cfgPath string,
 	version string,
@@ -166,7 +175,16 @@ func runSession(
 		job, err := client.NextJob(sctx)
 		switch {
 		case err == nil:
-			dispatchJob(sctx, client, routes, job)
+			if job.Kind == transport.KindAttendance {
+				// Việc chấm công KHÔNG đi qua hàng đợi máy in: chạy ở goroutine riêng để một
+				// lượt đọc 50.000 log không chặn tờ bill kế tiếp (tiêu chí 10).
+				att.dispatch(job)
+			} else if job.Kind != "" {
+				// ERP mới hơn giao loại việc cầu nối này chưa biết: bỏ qua, ERP tự hết hạn.
+				logf("job %d: loại việc %q chưa hỗ trợ — cập nhật cầu nối", job.ID, job.Kind)
+			} else {
+				dispatchJob(sctx, client, routes, job)
+			}
 			backoff = backoffMin // gọi được ERP = mạng lành, reset chờ
 			continue
 		case errors.Is(err, transport.ErrNoJob):

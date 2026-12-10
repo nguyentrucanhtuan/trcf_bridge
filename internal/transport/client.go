@@ -7,6 +7,7 @@ package transport
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -16,6 +17,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/nguyentrucanhtuan/trcf_bridge/internal/attendance"
 )
 
 // PollWait — thời gian ERP giữ request khi chưa có việc. 25s: đủ dài để không
@@ -27,9 +30,26 @@ const PollWait = 25 * time.Second
 // ra là để chịu độ trễ mạng — hết 35s mà im thì coi như đứt thật.
 const pollTimeout = PollWait + 10*time.Second
 
-// Job — một lần in.
+// KindAttendance — `kind` của việc CHẤM CÔNG trên cùng long-poll với việc in (048 delta
+// bridge-chuyen-tiep). Việc in không mang `kind` (ERP bản cũ chưa từng gửi trường này).
+const KindAttendance = "attendance"
+
+// CapsHeader / Caps — khả năng cầu nối TỰ KHAI ở mọi request lên ERP. ERP chỉ giao việc
+// chấm công cho chính lượt hỏi việc có khai, và cảnh báo "Bridge cần cập nhật" ở form máy
+// chấm công khi máy quầy chưa từng khai. Khai bằng header chứ không bằng phiên bản: ảnh
+// `:latest` mang phiên bản `main-<sha>`, không so được. ERP cũ (NestJS) bỏ qua header lạ.
+const (
+	CapsHeader = "X-TRCF-Bridge-Caps"
+	Caps       = "attendance"
+)
+
+// Job — một việc ERP giao: một lần in, hoặc (Kind = KindAttendance) một thao tác với máy
+// chấm công trong mạng quán.
 type Job struct {
 	ID int64 `json:"job_id"`
+	// Kind — rỗng = việc in; KindAttendance = việc chấm công (xem Attendance).
+	Kind       string           `json:"kind,omitempty"`
+	Attendance *attendance.Task `json:"attendance,omitempty"`
 	// PrinterID — máy in nào phải nhận. Máy quầy cầm nhiều máy in nên đây là thứ
 	// duy nhất phân biệt tờ bill với phiếu bếp.
 	PrinterID int    `json:"printer_id"`
@@ -74,6 +94,9 @@ type Client struct {
 	// heartbeat phải hỏng nhanh để không kẹt vòng lặp chính.
 	pollHTTP  *http.Client
 	shortHTTP *http.Client
+	// attendHTTP — gửi kết quả chấm công: một lượt đọc máy nhiều năm là vài MB log, mạng
+	// quán đẩy lên chậm, nên hạn rộng hơn shortHTTP (10 s) nhưng vẫn có trần.
+	attendHTTP *http.Client
 
 	// Giãn cách giữa hai lượt báo kết quả. Là trường (không phải hằng) để test rút
 	// xuống mili-giây — chờ thật 2 giây mỗi lượt thì không ai chạy test nữa.
@@ -104,6 +127,7 @@ func New(baseURL, token, version string) *Client {
 		version:    version,
 		pollHTTP:   &http.Client{Timeout: pollTimeout},
 		shortHTTP:  &http.Client{Timeout: 10 * time.Second},
+		attendHTTP: &http.Client{Timeout: attendanceTimeout},
 		reportWait: reportRetryWait,
 	}
 }
@@ -373,6 +397,68 @@ func (c *Client) Bindings(ctx context.Context) (int, []RemoteBinding, error) {
 func (c *Client) auth(req *http.Request) {
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("User-Agent", "trcf-bridge/"+c.version)
+	req.Header.Set(CapsHeader, Caps)
+}
+
+// attendanceTimeout — hạn MỘT lượt gửi kết quả chấm công.
+const attendanceTimeout = 60 * time.Second
+
+// ReportAttendance gửi kết quả việc chấm công về `/bridge/attendance-jobs/{id}/result`.
+//
+// Thử lại như báo kết quả in (mạng chập, ERP khởi động lại): mất kết quả là người đang
+// đứng chờ ở ERP nhận "Bridge không trả kết quả" dù máy đã làm xong. Gửi lại an toàn —
+// ERP chỉ nhận kết quả đầu tiên, kết quả muộn sau hạn bị bỏ mà vẫn trả 200. Thân nén
+// gzip: log chấm công lặp nhiều nên nén còn khoảng một phần mười.
+func (c *Client) ReportAttendance(ctx context.Context, jobID int64, res attendance.Result) error {
+	url := fmt.Sprintf("%s/bridge/attendance-jobs/%d/result", c.baseURL, jobID)
+	deadline := time.Now().Add(reportRetryLimit)
+	var last error
+	for attempt := 1; attempt <= reportAttempts; attempt++ {
+		if attempt > 1 {
+			if !sleepCtx(ctx, c.reportWait) || time.Now().After(deadline) {
+				return last
+			}
+		}
+		res.StampAge(time.Now())
+		retryable, err := c.postAttendance(ctx, url, res, jobID)
+		if err == nil {
+			return nil
+		}
+		last = err
+		if !retryable {
+			return err
+		}
+	}
+	return last
+}
+
+func (c *Client) postAttendance(ctx context.Context, url string, res attendance.Result, jobID int64) (retryable bool, err error) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if err := json.NewEncoder(zw).Encode(res); err != nil {
+		return false, fmt.Errorf("mã hoá kết quả chấm công %d: %w", jobID, err)
+	}
+	if err := zw.Close(); err != nil {
+		return false, fmt.Errorf("nén kết quả chấm công %d: %w", jobID, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &buf)
+	if err != nil {
+		return false, err
+	}
+	c.auth(req)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+
+	resp, err := c.attendHTTP.Do(req)
+	if err != nil {
+		return true, fmt.Errorf("báo kết quả chấm công %d: %w", jobID, err)
+	}
+	defer drain(resp)
+	if resp.StatusCode >= 300 {
+		return resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests,
+			fmt.Errorf("báo kết quả chấm công %d: ERP trả mã %d", jobID, resp.StatusCode)
+	}
+	return false, nil
 }
 
 // drain đọc nốt body rồi đóng, để kết nối được tái dùng thay vì bị vứt —
