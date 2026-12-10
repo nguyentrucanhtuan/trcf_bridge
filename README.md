@@ -194,6 +194,8 @@ internal/printer/    interface Write([]byte) — usb (dùng chung) · net · USB
 internal/escpos/     trang in thử + cắt giấy + đá két (KHÔNG dựng bill)
 internal/config/     config.json (server_url, token, printers[], drawer_pin)
 internal/transport/  long-poll + báo kết quả + heartbeat
+internal/attendance/ việc CHẤM CÔNG: 3 thao tác với máy ZKTeco (thử kết nối · đọc log · ghi giờ)
+internal/zk/         BẢN CHÉP client ZK của backend Go (+ zkfake) — `sync_test.go` giữ hai bản không lệch
 internal/pair/       đổi mã 6 số lấy token
 internal/service/    cài systemd unit
 ```
@@ -239,6 +241,40 @@ POST /bridge/jobs/{id}/result      {ok, error?}
 POST /bridge/heartbeat             {version, printers:[{printer_id, port_ok, last_err}]}
                                           mỗi 30s
 ```
+
+### Việc chấm công (048 delta bridge-chuyen-tiep, chỉ backend Go)
+
+ERP trên VPS không với tới máy chấm công trong mạng quán; máy quầy chạy cầu nối thì với tới. Máy chấm
+công nào được gắn với một Bridge ở form máy chấm công thì bốn thao tác (thử kết nối, đồng bộ, chỉnh giờ,
+nhân viên tự đồng bộ) đi qua Bridge đó; máy không gắn thì server vẫn gọi thẳng như trước.
+
+```
+mọi request lên ERP mang  X-TRCF-Bridge-Caps: attendance      ← khả năng TỰ KHAI (không so phiên bản)
+GET  /bridge/jobs/next?wait=25 → 200 {job_id, kind:"attendance",
+                                      attendance:{op, host, port, timeout, budget_ms, wall?}}
+POST /bridge/attendance-jobs/{id}/result   (Content-Encoding: gzip, trần 16 MiB sau giải nén)
+     {ok, error?:{kind,message,code,…}, device_time?, clock_age_ms?,
+      user_count?, log_count?, serial?, device_name?, firmware?, platform?,   ← op=test
+      logs?:[[mã NV, "2006-01-02 15:04:05"], …],                             ← op=read
+      time_set?}                                                             ← op=set_time
+```
+
+- **Chung long-poll với việc in, phân biệt bằng `kind`** (việc in không mang `kind`). ERP chỉ giao việc
+  chấm công cho chính lượt poll có header khả năng — Bridge bản cũ không bao giờ nhận, vẫn in bình thường;
+  form máy chấm công cảnh báo "Bridge cần cập nhật".
+- **Chạy song song với in:** mỗi việc chấm công một goroutine (trần 4 việc cùng lúc) trên ctx gốc — nạp lại
+  bản gán máy in không cắt ngang lượt đọc log. Đọc 50.000 log không chặn tờ bill kế tiếp.
+- **Cầu nối vẫn ngu:** chỉ 3 thao tác máy. Giờ máy và log trả dạng MẶT ĐỒNG HỒ — ERP giải mã theo múi giờ
+  quán, tính lệch giờ với `clock_age_ms` (không cần đồng hồ máy quầy đúng); set_time đặt `wall` (ERP dựng
+  lúc giao việc) + thời gian từ lúc nhận. Lỗi gửi dạng `zk.WireError` để ERP ra đúng câu chẩn đoán như khi
+  tự gọi máy. Ghép cặp vào/ra, chống trùng, đối chiếu bản sửa tay ở ERP.
+- **Hạn:** làm trong `budget_ms` (ERP tính từ `timeout` của máy); ERP chờ thêm 10 s rồi bỏ kết quả muộn
+  (vẫn trả 200, không ghi gì). Báo kết quả thử lại 4 lượt / 12 s như kết quả in.
+- Máy đặt khoá liên lạc (comm key ≠ 0) bị ERP chặn trước khi giao — Bridge không bao giờ cầm mật khẩu máy.
+
+Gói `internal/zk` là bản chép từ `trcf_erp_backend_golang/internal/zk`: sửa ở backend trước rồi chép sang;
+`go test ./internal/zk/` trong checkout umbrella báo đỏ khi hai bản lệch. Phát hành: ảnh `:latest` (Linux) +
+build lại `trcfcore.aar` rồi app Android (`android/build-core.sh`).
 
 Cần thêm route `/bridge/*` → backend trong Caddyfile của [`trcf_deploy`](../trcf_deploy/Caddyfile).
 
